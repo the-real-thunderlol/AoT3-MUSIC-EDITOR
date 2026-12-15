@@ -7,6 +7,8 @@ See ka1a.py for the format.
 """
 
 import argparse
+from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import soundfile
@@ -14,47 +16,58 @@ import soundfile
 from . import ka1a
 
 
+@dataclass(frozen=True)
+class Fields:
+    """the position fields of a layout's bands 8..20, in stream order (per band: its main code, then its other codes).
+    One array entry per field, so a whole frame is unpacked in one go instead of field by field"""
+    byte: np.ndarray     # frame byte the field's bits start in
+    shift: np.ndarray    # and the bit inside that byte
+    mask: np.ndarray     # its position_bits lowest bits set
+    start: np.ndarray    # first coefficient of its band
+    band: np.ndarray     # its band, counted from band 8
+    is_sub: np.ndarray   # not the band's main code
+    sub: np.ndarray      # number of the sub code that gives its value (meaningless for main codes)
 
-def read_positions(position_bits, band, field):
-    """position of the band's kept coefficient number "field", for every frame"""
-    bits = position_bits[:, field: field + band.position_bits]
-    return band.start + bits @ (1 << np.arange(band.position_bits))
+
+@lru_cache(maxsize=None)
+def frame_plan(bitrate_index, submode):
+    layout = ka1a.FrameLayout(bitrate_index, submode)
+    rows = []
+    bit = 0
+
+    for number, band in enumerate(layout.bands):
+        for kept in range(band.codes):
+            rows.append((layout.positions.start + bit // 8, bit % 8, (1 << band.position_bits) - 1, band.start, number, kept > 0))
+            bit += band.position_bits
+
+    byte, shift, mask, start, band, is_sub = (np.array(column) for column in zip(*rows))
+    return layout, Fields(byte, shift, mask, start, band, is_sub, np.cumsum(is_sub) - 1)
 
 
-def unpack_layout(frames, scalefactor, layout):
+def unpack_layout(frames, scalefactor, layout, fields):
     """frames that share one layout -> coefficients"""
-    rows = np.arange(len(frames))
     scale = scalefactor[:, None]
     codes = frames[:, layout.codes].view(np.int8)
-    position_bits = np.unpackbits(frames[:, layout.positions], axis=1, bitorder="little")
 
-    sub_codes = codes[:, layout.main_codes.stop:]
+    # a field is at most 7 bits from any bit of a byte, so it sits inside that byte and the next
+    two_bytes = frames[:, fields.byte] | (frames[:, fields.byte + 1].astype(np.uint16) << 8)
+    positions = fields.start + ((two_bytes >> fields.shift) & fields.mask)
+
     if layout.nibbles:
+        # 4 bit sub codes scale their band's main coefficient
+        sub_codes = codes[:, layout.main_codes.stop:]
         nibbles = np.stack([sub_codes & 0x0F, (sub_codes >> 4) & 0x0F], axis=2).reshape(len(frames), -1)
-        sub_factors = nibbles.astype(np.float32) * ka1a.NIBBLE_STEP - 1
+        factors = np.where(fields.is_sub, nibbles[:, fields.sub].astype(np.float32) * ka1a.NIBBLE_STEP - 1, np.float32(1))
+        values = ka1a.codes_to_coefs(codes[:, layout.main_codes], scale)[:, fields.band] * factors
+    else:
+        code = np.where(fields.is_sub, layout.main_codes.stop + fields.sub, layout.main_codes.start + fields.band)
+        values = ka1a.codes_to_coefs(codes[:, code], scale)
 
     # positions can go past the last coefficient, the spare room is cut off at the end
     coefs = np.zeros((len(frames), ka1a.BLOCK_SAMPLES), np.float32)
     coefs[:, :layout.low_codes] = ka1a.codes_to_coefs(codes[:, :layout.low_codes], scale)
-    main_coefs = ka1a.codes_to_coefs(codes[:, layout.main_codes], scale)
-
-    field = 0
-    sub_code = 0
-    for band, main_coef in zip(layout.bands, main_coefs.T):
-        coefs[rows, read_positions(position_bits, band, field)] = main_coef
-        field += band.position_bits
-
-        # later codes overwrite earlier ones on the same position, like the game does
-        for _ in range(1, band.codes):
-            if layout.nibbles:
-                coef = sub_factors[:, sub_code] * main_coef
-            else:
-                coef = ka1a.codes_to_coefs(sub_codes[:, sub_code], scalefactor)
-
-            coefs[rows, read_positions(position_bits, band, field)] = coef
-            field += band.position_bits
-            sub_code += 1
-
+    # later codes overwrite earlier ones on the same position, like the game does: numpy assigns in field order
+    coefs[np.arange(len(frames))[:, None], positions] = values
     return coefs[:, :ka1a.FRAME_SAMPLES]
 
 
@@ -65,9 +78,10 @@ def unpack_frames(frames, bitrate_index):
 
     for submode in (False, True):
         selected = (scalefactor < 0) == submode
+        if selected.all():
+            return unpack_layout(frames, np.abs(scalefactor), *frame_plan(bitrate_index, submode))
         if selected.any():
-            layout = ka1a.FrameLayout(bitrate_index, submode)
-            coefs[selected] = unpack_layout(frames[selected], np.abs(scalefactor[selected]), layout)
+            coefs[selected] = unpack_layout(frames[selected], np.abs(scalefactor[selected]), *frame_plan(bitrate_index, submode))
 
     return coefs
 

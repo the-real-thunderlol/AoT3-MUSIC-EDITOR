@@ -49,7 +49,9 @@ class Engine:
         if not self.start <= self.position < self.end:
             self.position = self.start
 
-        self._output = sounddevice.OutputStream(samplerate=self.sample_rate, channels=2, dtype="float32", callback=self._fill)
+        # "low" halves the delay between a click and what is heard (about 0.09 s instead of 0.18 s)
+        self._output = sounddevice.OutputStream(samplerate=self.sample_rate, channels=2, dtype="float32", latency="low",
+                                                callback=self._fill)
         self._output.start()
 
     def pause(self):

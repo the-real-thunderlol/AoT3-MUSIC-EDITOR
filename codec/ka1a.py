@@ -161,11 +161,20 @@ class FrameLayout:
         self.codes = slice(self.positions.stop, self.frame_size)
 
 
+def _code_coefs():
+    """the coefficient of every code byte at scalefactor 1, a table so decoding is a lookup and not an exp per code"""
+    codes = np.arange(256, dtype=np.uint8).view(np.int8)
+    magnitude = np.abs(codes.astype(np.int16))
+    coefs = np.exp((magnitude - CODE_MAX).astype(np.float32) * CODE_LOG_STEP)
+    return np.where(codes == 0, np.float32(0), np.copysign(coefs, codes)).astype(np.float32)
+
+
+CODE_COEFS = _code_coefs()
+
+
 def codes_to_coefs(codes, scalefactor):
     """signed 8 bit codes -> coefficients, code 0 = silence"""
-    magnitude = np.abs(codes.astype(np.int16))
-    coefs = np.exp((magnitude - CODE_MAX).astype(np.float32) * CODE_LOG_STEP) * scalefactor
-    return np.where(codes == 0, np.float32(0), np.copysign(coefs, codes)).astype(np.float32)
+    return CODE_COEFS[codes.view(np.uint8)] * scalefactor
 
 
 def coefs_to_codes(coefs, scalefactor):

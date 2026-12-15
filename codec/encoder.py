@@ -80,15 +80,16 @@ def encode(samples, sample_rate, loop_start=None, bitrate_mode=DEFAULT_BITRATE_M
     # block N covers halves N and N + 1, half 0 is the silence in front of the first sample
     halves = np.zeros((blocks + 1, ka1a.FRAME_SAMPLES, channels), np.float32)
     halves[1:].reshape(-1, channels)[:num_samples] = samples
-    halves = halves.transpose(0, 2, 1)
+    # one row per frame and in one piece of memory: only then the transform below is a single fast matrix product
+    halves = np.ascontiguousarray(halves.transpose(0, 2, 1))
 
     frames = np.empty((blocks, channels, layout.frame_size), np.uint8)
 
     for start in range(0, blocks, ka1a.BLOCKS_PER_PASS):
         stop = min(start + ka1a.BLOCKS_PER_PASS, blocks)
-        coefs = (halves[start: stop] @ ka1a.ANALYSIS[:ka1a.FRAME_SAMPLES]
-                 + halves[start + 1: stop + 1] @ ka1a.ANALYSIS[ka1a.FRAME_SAMPLES:])
-        frames[start: stop] = pack_frames(coefs.reshape(-1, ka1a.FRAME_SAMPLES), layout).reshape(stop - start, channels, -1)
+        coefs = (halves[start: stop].reshape(-1, ka1a.FRAME_SAMPLES) @ ka1a.ANALYSIS[:ka1a.FRAME_SAMPLES]
+                 + halves[start + 1: stop + 1].reshape(-1, ka1a.FRAME_SAMPLES) @ ka1a.ANALYSIS[ka1a.FRAME_SAMPLES:])
+        frames[start: stop] = pack_frames(coefs, layout).reshape(stop - start, channels, -1)
 
     data = frames.tobytes()
     return header.pack(len(data)) + data

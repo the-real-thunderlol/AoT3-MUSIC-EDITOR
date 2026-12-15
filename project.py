@@ -14,10 +14,11 @@ A patched bank is two loose files (.srst rebuilt, .srsa with the new offsets, si
 plus their records in root.rdb. While a backup exists, original audio is read from it.
 """
 
+import csv
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from archive import ktsr
@@ -29,6 +30,7 @@ BACKUP_FOLDER = "music_toolkit_backup"
 CREATED_FILE = "created.json"
 MANIFEST_FILE = "music_mod.json"
 MUSIC_NAME = "bgm"  # every music bank has it in its name, not case sensitive
+TITLES_FILE = Path(__file__).parent / "data" / "track_names.csv"
 
 
 @dataclass
@@ -42,11 +44,18 @@ class Bank:
 class Track:
     bank: Bank
     stream: ktsr.Stream
+    copies: list = field(default_factory=list)  # the same stream shipped again in other banks, as Tracks
+    title: str = None    # the song title the game's music gallery shows, None when it lists none
 
     @property
     def key(self):
         """how a mod names the track, stays the same whatever order tracks are listed in"""
         return f"{self.bank.name}/0x{self.stream.id:08x}"
+
+    @property
+    def everywhere(self):
+        """the track and its copies: the game may play any of them, so a replacement goes into all"""
+        return [self, *self.copies]
 
     @property
     def name(self):
@@ -60,6 +69,15 @@ class Track:
 def bank_name(entry):
     """R_SRSA［SE1_Common_bgm_1］ -> SE1_Common_bgm_1"""
     return re.search("［(.+)］", entry.name).group(1)
+
+
+def track_titles():
+    """stream id (0x????????) -> song title, from data/track_names.csv.
+    The titles are the game's own: its music gallery table links a sound id to a line of the BGMName text table"""
+    if not TITLES_FILE.exists():
+        return {}
+    with open(TITLES_FILE, encoding="utf-8", newline="") as file:
+        return {row["track"]: row["title"] for row in csv.DictReader(file)}
 
 
 def music_banks(rdb):
@@ -79,19 +97,24 @@ class Mod:
     def _save(self):
         (self.folder / MANIFEST_FILE).write_text(json.dumps({"tracks": self.tracks}, indent=2, ensure_ascii=False), "utf-8")
 
+    def _listed_key(self, track):
+        """the key the manifest lists the track under (its own or one of its copies'), None if it is not replaced"""
+        return next((copy.key for copy in track.everywhere if copy.key in self.tracks), None)
+
     def file(self, track):
         """the track's replacement .ka1a, None if it has none"""
-        listed = self.tracks.get(track.key)
-        return listed and self.folder / listed["file"]
+        key = self._listed_key(track)
+        return key and self.folder / self.tracks[key]["file"]
 
     def store(self, track, stream):
         file_name = re.sub(r"[^\w.-]+", "_", f"{track.name}_{track.stream.id:08x}") + ".ka1a"
         (self.folder / file_name).write_bytes(stream)
+        self.tracks.pop(self._listed_key(track), None)
         self.tracks[track.key] = {"name": track.name, "file": file_name}
         self._save()
 
     def remove(self, track):
-        (self.folder / self.tracks.pop(track.key)["file"]).unlink(missing_ok=True)
+        (self.folder / self.tracks.pop(self._listed_key(track))["file"]).unlink(missing_ok=True)
         self._save()
 
 
@@ -103,9 +126,17 @@ class Game:
 
         # the game as shipped: files a patch changed are read from the backup
         self.rdb = Rdb(self.release, overlay=self.backup)
-        self.tracks = [Track(bank, stream)
-                       for bank in music_banks(self.rdb)
-                       for stream in ktsr.read_streams(self.rdb.read(bank.sounds))]
+        # some streams ship in two banks (same id, same data): they are one track with copies
+        tracks = {}
+        titles = track_titles()
+        for bank in music_banks(self.rdb):
+            for stream in ktsr.read_streams(self.rdb.read(bank.sounds)):
+                track = Track(bank, stream, title=titles.get(f"0x{stream.id:08x}"))
+                first = tracks.setdefault((stream.id, stream.size), track)
+                if first is not track:
+                    first.copies.append(track)
+
+        self.tracks = sorted(tracks.values(), key=lambda track: track.name)
 
     def read_original(self, track):
         """the track's KA1A stream as shipped"""
@@ -118,7 +149,8 @@ class Game:
 
     @property
     def patched(self):
-        return self.backup.exists()
+        """created.json marks a backup that still has to go back into the game"""
+        return (self.backup / CREATED_FILE).exists()
 
     def restore(self):
         """put every backed up file back and delete the backup"""
@@ -133,19 +165,39 @@ class Game:
             if file.is_file() and file != created_file:
                 shutil.copy2(file, self.release / file.relative_to(self.backup))
 
-        shutil.rmtree(self.backup)
+        # the game is original again from here on, even if Windows keeps the folder (open in Explorer)
+        created_file.unlink()
+        shutil.rmtree(self.backup, ignore_errors=True)
 
     def _back_up(self, rdb, banks):
-        """copy everything a patch of these banks will change, before anything is written"""
-        changed = [rdb.rdb_file] + [rdb.loose_file(entry) for bank in banks for entry in (bank.sounds, bank.streams)]
-        created = [relative for relative in changed if not (self.release / relative).exists()]
+        """make the backup hold the original of everything a patch of these banks will change, and nothing else.
+        Originals an earlier patch put there stay. Files are moved, not copied: a move takes no time and the patch
+        writes them again anyway"""
+        marker = self.backup / CREATED_FILE
+        created = {Path(relative) for relative in json.loads(marker.read_text("utf-8"))} if self.patched else set()
+        backed = {file.relative_to(self.backup) for file in self.backup.rglob("*") if file.is_file() and file != marker}
 
-        self.backup.mkdir()
-        (self.backup / CREATED_FILE).write_text(json.dumps(created), "utf-8")
+        rdb_file = Path(rdb.rdb_file)
+        changed = {rdb_file} | {Path(rdb.loose_file(entry)) for bank in banks for entry in (bank.sounds, bank.streams)}
 
-        for relative in set(changed) - set(created):
+        # what the earlier patch changed and this one leaves alone goes back to how it shipped
+        for relative in created - changed:
+            (self.release / relative).unlink(missing_ok=True)
+        for relative in backed - changed:
+            (self.backup / relative).replace(self.release / relative)
+
+        new = changed - backed - created
+        created = (created & changed) | {relative for relative in new if not (self.release / relative).exists()}
+
+        self.backup.mkdir(exist_ok=True)
+        if rdb_file in new:
+            shutil.copy2(self.release / rdb_file, self.backup / rdb_file)  # the game keeps its table of contents throughout
+
+        # from the marker on, restore puts back whatever has reached the backup
+        marker.write_text(json.dumps(sorted(relative.as_posix() for relative in created)), "utf-8")
+        for relative in new - created - {rdb_file}:
             (self.backup / relative).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.release / relative, self.backup / relative)
+            (self.release / relative).replace(self.backup / relative)
 
     def _patch_bank(self, rdb, bank, replacements):
         srsa = bytearray(rdb.read(bank.sounds))
@@ -182,17 +234,21 @@ class Game:
         rdb.write_loose(bank.sounds, [srsa])
 
     def patch(self, mod):
-        """restore the game, then write every track the mod lists into it. Gives back how many tracks went in"""
-        self.restore()
+        """write every track the mod lists into the game as shipped. Gives back how many tracks went in.
+        The backup of an earlier patch is kept and patched from, so nothing is copied back and forth"""
+        if not self.patched:
+            shutil.rmtree(self.backup, ignore_errors=True)  # leftovers of a backup that could not be deleted
 
+        replaced = [track for track in self.tracks if mod.file(track)]
         replacements = {}  # bank name -> {stream id: .ka1a path}
-        for track in self.tracks:
-            if mod.file(track):
-                replacements.setdefault(track.bank.name, {})[track.stream.id] = mod.file(track)
+        for track in replaced:
+            for copy in track.everywhere:
+                replacements.setdefault(copy.bank.name, {})[copy.stream.id] = mod.file(track)
 
-        rdb = Rdb(self.release)
+        rdb = Rdb(self.release, overlay=self.backup)  # the table of contents as shipped
         banks = [bank for bank in music_banks(rdb) if bank.name in replacements]
         if not banks:
+            self.restore()
             return 0
 
         self._back_up(rdb, banks)
@@ -204,4 +260,4 @@ class Game:
             self.restore()
             raise
 
-        return sum(len(bank_replacements) for bank_replacements in replacements.values())
+        return len(replaced)

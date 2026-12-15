@@ -24,6 +24,7 @@ import dearpygui.dearpygui as dpg
 
 import audio
 import dialogs
+import settings
 import theme
 from codec import decoder, encoder, ka1a
 from playback import Engine
@@ -32,14 +33,19 @@ from project import MANIFEST_FILE, Game, Mod
 TITLE = "AOT3 Audio Editor"
 ICON = str(Path(__file__).parent / "icon" / "icon.ico")
 AUDIO_FILES = [("Audio", "*.wav;*.flac;*.ogg;*.mp3;*.aiff"), ("All files", "*.*")]
-GAME_FILES = [("AOT3", "AOT3.exe"), ("Programs", "*.exe")]
+GAME_EXE = "AOT3.exe"
+GAME_FILES = [("AOT3", GAME_EXE), ("Programs", "*.exe")]
 LINKS = [("Reddit: u/_Thunderlol_", "https://reddit.com/u/_Thunderlol_"),
          ("AOT2 Discord", "https://discord.com/invite/t8SwB7kkjy")]
 
 LIST_WIDTH = 340
 BOTTOM_BAR_HEIGHT = 46
-PLOT_HEIGHT = 170
+BELOW_PLOT_HEIGHT = 398  # everything under the waveform, which takes the height that is left: nothing scrolls
+TIME_WIDTH = 150         # room right of the playback slider for the time
+TIME_LABEL_WIDTH = 84    # "Loop Time:", "Start Time:", "End Time:" share one column
+TIME_ENTRY_WIDTH = 130
 WAVE_BUCKETS = 3000   # waveform columns, recomputed for whatever part of the track is on screen
+WAVE_MARGIN = 0.5     # of the view, also drawn past both its ends: a pan or zoom shows up one frame before its redraw
 SKIP_SECONDS = 5
 END_PREVIEW_SECONDS = 0.1
 FRAMES_TO_SHOW_LIMITS = 2
@@ -81,6 +87,7 @@ class Player:
         self.signal = None
         self.markers = {}       # trim_start, trim_end, loop: samples
         self.loaded_markers = {}
+        self.unapplied = set()  # keys of tracks with an uploaded sound that Apply Changes has not confirmed yet
         self.view = None        # time axis limits the waveform was last drawn for
         self.free_axis_at = None  # frame at which the time axis stops being locked to the whole track
 
@@ -107,8 +114,9 @@ class Player:
                 action()
             except Exception as error:
                 traceback.print_exc()
+                hint = "\n\nA file is in use. Close the game, then try again." if isinstance(error, PermissionError) else ""
                 self.status(f"Failed: {error}")
-                dialogs.error(TITLE, str(error))
+                dialogs.error(TITLE, f"{error}{hint}")
             finally:
                 self.busy.release()
 
@@ -121,14 +129,19 @@ class Player:
 
     def build(self):
         dpg.create_context()
-        _, title_font = theme.load_fonts()
+        _, heading_font, title_font = theme.load_fonts()
         theme.apply()
         accent = theme.accent_button()
         dim = theme.text_colour(theme.TEXT_DIM)
-        self.replaced_theme = theme.text_colour(theme.ACCENT_HOVER)
+        self.replaced_theme = theme.text_colour(theme.REPLACED)
 
         def dim_text(text, **options):
             dpg.bind_item_theme(dpg.add_text(text, **options), dim)
+
+        def heading(text):
+            item = dpg.add_text(text)
+            if heading_font:
+                dpg.bind_item_font(item, heading_font)
 
         with dpg.window(tag="main"):
             with dpg.group(horizontal=True):
@@ -153,7 +166,7 @@ class Player:
 
                     self.build_waveform()
                     self.build_transport()
-                    self.build_editing(accent, dim_text)
+                    self.build_editing(accent, heading)
 
             with dpg.table(header_row=False):
                 dpg.add_table_column(width_fixed=True)
@@ -166,7 +179,7 @@ class Player:
                         dpg.bind_item_theme(dpg.add_button(label="Apply Patch", callback=lambda: self.start(self.patch_game)), accent)
                         dpg.add_button(label="Restore", callback=lambda: self.start(self.restore_game))
 
-        with dpg.window(tag="about", label="About", modal=True, show=False, no_resize=True, width=380, height=250, pos=(420, 220)):
+        with dpg.window(tag="about", label="About", modal=True, show=False, no_resize=True, width=380, height=270, pos=(420, 220)):
             dpg.add_text(TITLE)
             dim_text("Made by thunderlol")
             dim_text("KA1A and KTSR formats from vgmstream (bnnm, Kelebek1, AceKombat)", wrap=350)
@@ -186,13 +199,13 @@ class Player:
     def build_waveform(self):
         with dpg.group(horizontal=True):
             dpg.add_text("Waveform:")
-            dpg.add_button(label="Fit", width=44, callback=lambda: self.zoom_fit())
+            dpg.add_button(label="Fit", width=40, callback=lambda: self.zoom_fit())
             dpg.add_button(label="+", width=32, callback=lambda: self.zoom(1 / ZOOM_STEP))
             dpg.add_button(label="-", width=32, callback=lambda: self.zoom(ZOOM_STEP))
             dpg.add_text("100%", tag="zoom")
 
         # left click / drag seeks (see update), middle drag pans, wheel zooms, right click sets the loop point
-        with dpg.plot(tag="plot", height=PLOT_HEIGHT, width=-1, no_title=True, no_menus=True, no_box_select=True, no_mouse_pos=True,
+        with dpg.plot(tag="plot", height=-BELOW_PLOT_HEIGHT, width=-1, no_title=True, no_menus=True, no_box_select=True, no_mouse_pos=True,
                       pan_button=dpg.mvMouseButton_Middle, fit_button=dpg.mvMouseButton_Middle):
             dpg.add_plot_axis(dpg.mvXAxis, tag="time_axis", tick_format="%gs", no_gridlines=True)
             with dpg.plot_axis(dpg.mvYAxis, tag="level_axis", no_tick_marks=True, no_tick_labels=True, no_gridlines=True,
@@ -209,58 +222,67 @@ class Player:
 
         with dpg.group(horizontal=True):
             dpg.add_text("Playback:")
-            dpg.add_slider_float(tag="seek", width=-1, format="", max_value=1, callback=lambda sender, seconds: self.seek(seconds))
-            dpg.bind_item_theme("seek", theme.playback_bar())
-        dpg.add_text("0:00.000 / 0:00.000", tag="time")
+            dpg.add_slider_float(tag="seek", width=-TIME_WIDTH, format="", max_value=1, callback=lambda sender, seconds: self.seek(seconds))
+            dpg.add_text("0:00.000 / 0:00.000", tag="time")
 
     def build_transport(self):
         with dpg.group(horizontal=True):
-            dpg.add_button(label="|<", width=44, callback=lambda: self.seek_sample(self.markers["trim_start"]))
-            dpg.add_button(label="<<", width=44, callback=lambda: self.skip(-SKIP_SECONDS))
+            dpg.add_button(label="|<", width=40, callback=lambda: self.seek_sample(self.markers["trim_start"]))
+            dpg.add_button(label="<<", width=40, callback=lambda: self.skip(-SKIP_SECONDS))
             dpg.add_button(label="Play", tag="play", width=80, callback=lambda: self.toggle_play())
-            dpg.add_button(label=">>", width=44, callback=lambda: self.skip(SKIP_SECONDS))
-            dpg.add_button(label=">|", width=44, callback=lambda: self.skip_to_end())
-            dpg.add_button(label="Stop", width=60, callback=lambda: self.stop())
-            dpg.add_spacer(width=10)
+            dpg.bind_item_theme("play", theme.outlined_button())
+            dpg.add_button(label=">>", width=40, callback=lambda: self.skip(SKIP_SECONDS))
+            dpg.add_button(label=">|", width=40, callback=lambda: self.skip_to_end())
+            dpg.add_button(label="Stop", width=56, callback=lambda: self.stop())
+            dpg.add_spacer(width=4)
             dpg.add_checkbox(label="Loop", tag="loop_playback", default_value=True, callback=lambda: self.sync_markers())
-            dpg.add_spacer(width=10)
+            dpg.add_spacer(width=4)
             dpg.add_text("Vol:")
-            dpg.add_slider_int(tag="volume", width=140, max_value=100, default_value=round(self.engine.volume * 100),
+            dpg.add_slider_int(tag="volume", width=110, max_value=100, default_value=round(self.engine.volume * 100),
                                format="%d%%", callback=lambda sender, percent: setattr(self.engine, "volume", percent / 100))
 
-    def build_editing(self, accent, dim_text):
-        def time_row(name, label, colour):
-            dpg.add_text(label)
-            dpg.add_input_text(tag=f"{name}_input", width=130, default_value=stamp(0), on_enter=True,
-                               callback=lambda: self.update_time(name))
-            dpg.add_button(label="Update Time", callback=lambda: self.update_time(name))
-            dpg.bind_item_theme(dpg.add_button(label="Set to Playback Position", callback=lambda: self.move_marker(
-                name, self.engine.position / self.header.sample_rate)), theme.coloured_button(colour))
+    def build_editing(self, accent, heading):
+        def time_rows(rows):
+            """label, entry and buttons of each marker in columns, the same in every section so the rows line up"""
+            with dpg.table(header_row=False, policy=dpg.mvTable_SizingFixedFit):
+                dpg.add_table_column(init_width_or_weight=TIME_LABEL_WIDTH)
+                for _ in range(4):
+                    dpg.add_table_column()
 
-        with dpg.child_window(border=True, auto_resize_y=True):
-            dim_text("Replace Sound")
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Upload Sound", callback=lambda: self.start(self.upload_sound))
-                dpg.add_button(label="Revert", callback=lambda: self.start(self.revert_sound))
-                dpg.bind_item_theme(dpg.add_text("", tag="replace_label"), self.replaced_theme)
+                for name, label in rows.items():
+                    with dpg.table_row(tag=f"{name}_row"):
+                        dpg.add_text(label)
+                        dpg.add_input_text(tag=f"{name}_input", width=TIME_ENTRY_WIDTH, default_value=stamp(0), on_enter=True,
+                                           callback=lambda sender, value, name: self.update_time(name), user_data=name)
+                        dpg.add_button(label="Update Time", callback=lambda sender, value, name: self.update_time(name), user_data=name)
+                        dpg.bind_item_theme(dpg.add_button(label="Set to Playback Position", user_data=name, callback=lambda sender, value, name:
+                                            self.move_marker(name, self.engine.position / self.header.sample_rate)),
+                                            theme.coloured_button(MARKERS[name]))
 
-        with dpg.child_window(border=True, auto_resize_y=True):
-            dim_text("Edit Loop Point")
-            with dpg.group(horizontal=True):
-                time_row("loop", "Loop Time:", theme.LOOP_BUTTON)
+        with dpg.group() as sections:
+            with dpg.child_window(border=True, auto_resize_y=True):
+                heading("Replace Sound")
+                with dpg.group(horizontal=True):
+                    dpg.add_button(label="Upload Sound", callback=lambda: self.start(self.upload_sound))
+                    dpg.add_button(label="Revert", callback=lambda: self.start(self.revert_sound))
+                    dpg.bind_item_theme(dpg.add_text("", tag="replace_label"), self.replaced_theme)
 
-        with dpg.child_window(border=True, auto_resize_y=True):
-            dim_text("Trim Points (for Replace)")
-            with dpg.group(horizontal=True):
-                time_row("trim_start", "Start Time:", theme.TRIM_START_BUTTON)
-            with dpg.group(horizontal=True):
-                time_row("trim_end", "End Time: ", theme.TRIM_END_BUTTON)
-                dpg.add_button(label="Reset", callback=lambda: self.reset_trim())
+            with dpg.child_window(border=True, auto_resize_y=True):
+                heading("Edit Loop Point")
+                time_rows({"loop": "Loop Time:"})
+
+            with dpg.child_window(border=True, auto_resize_y=True):
+                heading("Trim Points (for Replace)")
+                time_rows({"trim_start": "Start Time:", "trim_end": "End Time:"})
+                dpg.add_button(label="Reset", parent="trim_end_row", callback=lambda: self.reset_trim())
+
+        dpg.bind_item_theme(sections, theme.card())  # the sections are boxes of their own inside the panel
 
         dpg.bind_item_theme(dpg.add_button(label="Apply Changes", width=-1, callback=lambda: self.start(self.apply_changes)), accent)
 
     def run(self):
         dpg.show_viewport()
+        self.start(self.reopen_last)
         while dpg.is_dearpygui_running():
             self.update()
             dpg.render_dearpygui_frame()
@@ -303,7 +325,7 @@ class Player:
         if stop - start < 2:
             return
 
-        edges, lowest, highest = audio.peaks(self.signal, start, stop, WAVE_BUCKETS)
+        edges, lowest, highest = audio.peaks(self.signal, start, stop, WAVE_BUCKETS, WAVE_MARGIN)
         dpg.configure_item("wave", x=(edges / rate).tolist(), y1=highest.tolist(), y2=lowest.tolist())
 
     def seconds(self):
@@ -343,8 +365,8 @@ class Player:
 
     def track_label(self, index):
         track = self.game.tracks[index]
-        replaced = self.mod and self.mod.file(track)
-        return f"{index + 1:03d}   {track.name or track.key}" + ("   [REPLACED]" if replaced else ""), replaced
+        replaced = track.key in self.unapplied
+        return f"{index + 1:03d} - {track.title or track.name or track.key}" + ("   [REPLACED]" if replaced else ""), replaced
 
     def refresh_label(self, index):
         label, replaced = self.track_label(index)
@@ -368,8 +390,10 @@ class Player:
             return
 
         wanted = dpg.get_value("search").lower()
-        for index in range(len(self.game.tracks)):
-            dpg.configure_item(f"track_{index}", show=wanted in self.track_label(index)[0].lower())
+        for index, track in enumerate(self.game.tracks):
+            # a titled track is still found by its internal name
+            searched = f"{self.track_label(index)[0]} {track.name}".lower()
+            dpg.configure_item(f"track_{index}", show=wanted in searched)
 
     def show_paths(self):
         mod = f"Mod: {self.mod.folder.name}" if self.mod else "No mod folder loaded"
@@ -408,14 +432,14 @@ class Player:
 
         seconds = len(samples) / header.sample_rate
         replaced = self.mod and self.mod.file(track)
-        dpg.set_value("title", track.name or track.key)
-        dpg.set_value("details", "   |   ".join([
-            track.bank.name, f"{header.frames_per_block} channels", f"{header.sample_rate} Hz", clock(seconds),
+        dpg.set_value("title", track.title or track.name or track.key)
+        dpg.set_value("details", "   |   ".join(([track.name] if track.title else []) + [
+            " + ".join(copy.bank.name for copy in track.everywhere), f"{header.frames_per_block} channels", f"{header.sample_rate} Hz", clock(seconds),
             "loops in game" if track.loops else "plays once in game", "REPLACED" if replaced else "original"]))
 
         self.markers = {"trim_start": 0, "trim_end": len(samples), "loop": header.loop_start}
         self.loaded_markers = dict(self.markers)
-        dpg.set_value("replace_label", "[REPLACED]" if replaced else "")
+        dpg.set_value("replace_label", "[REPLACED]" if track.key in self.unapplied else "")
         dpg.configure_item("seek", max_value=seconds)
         self.sync_markers()
 
@@ -505,12 +529,20 @@ class Player:
 
     def show_mod(self, mod):
         self.mod = mod
+        self.unapplied.clear()
         self.post(self.fill_tracks)
         if self.selected is not None:
             self.reload()  # the folder may replace the track on screen
 
         found = f"{MANIFEST_FILE} found, {len(mod.tracks)} replaced tracks" if mod.tracks else f"no {MANIFEST_FILE} yet, new mod"
         self.status(f"{len(self.game.tracks)} music tracks | Mod folder: {mod.folder} ({found})")
+        settings.save(game=self.game.folder, mod=mod.folder)
+
+    def show_game(self, exe_path, mod):
+        self.status("Reading the game's music...")
+        self.game = Game(exe_path)
+        self.track = self.selected = None
+        self.show_mod(mod)
 
     def open_game(self):
         path = dialogs.open_file("Select AOT3.exe", GAME_FILES)
@@ -522,11 +554,14 @@ class Player:
         mod = self.pick_mod()
         if not mod:
             return self.status("Not opened: a mod folder is needed to work in")
+        self.show_game(path, mod)
 
-        self.status("Reading the game's music...")
-        self.game = Game(path)
-        self.track = self.selected = None
-        self.show_mod(mod)
+    def reopen_last(self):
+        """on start: the game and mod folder of the last session, when both are still there"""
+        paths = settings.load()
+        game, mod = Path(paths.get("game", "")), Path(paths.get("mod", ""))
+        if paths and (game / "asset").exists() and mod.is_dir():
+            self.show_game(game / GAME_EXE, Mod(mod))
 
     def load_folder(self):
         if not self.game:
@@ -551,6 +586,7 @@ class Player:
         samples = audio.read_for_track(path, self.header.sample_rate, self.header.frames_per_block)
         loop_start = 0 if track.loops else None
         self.mod.store(track, encoder.encode(samples, self.header.sample_rate, loop_start, self.header.bitrate_mode))
+        self.unapplied.add(track.key)
         self.reload()
 
     def revert_sound(self):
@@ -559,6 +595,7 @@ class Player:
             return self.status("This track is not replaced")
 
         self.mod.remove(track)
+        self.unapplied.discard(track.key)
         self.reload()
 
     def apply_changes(self):
@@ -566,7 +603,12 @@ class Player:
         if not track:
             return
         if self.markers == self.loaded_markers:
-            return self.status("Nothing to apply, move the loop point or a trim point first")
+            if track.key not in self.unapplied:
+                return self.status("Nothing to apply, move the loop point or a trim point first")
+
+            self.unapplied.discard(track.key)
+            self.post(lambda: (dpg.set_value("replace_label", ""), self.refresh_label(self.selected)))
+            return self.status("Applied changes")
 
         start, end = self.markers["trim_start"], self.markers["trim_end"]
         loop_start = self.markers["loop"] - start if track.loops else None
@@ -579,6 +621,7 @@ class Player:
             stream = encoder.encode(self.samples[start:end], self.header.sample_rate, loop_start, self.header.bitrate_mode)
 
         self.mod.store(track, stream)
+        self.unapplied.discard(track.key)
         self.reload()
 
     def export_tracks(self, indexes):
@@ -590,7 +633,7 @@ class Player:
         for count, index in enumerate(indexes, 1):
             track = self.game.tracks[index]
             self.status(f"Exporting {count} / {len(indexes)}: {track.name}")
-            wav = Path(folder) / (re.sub(r"[^\w.-]+", "_", f"{index + 1:03d}_{track.name}") + ".wav")
+            wav = Path(folder) / (re.sub(r"[^\w.-]+", "_", f"{index + 1:03d}_{track.title or track.name}") + ".wav")
 
             if not wav.exists():  # a rerun continues where the last one stopped
                 samples, header = decoder.decode(self.game.read(track, self.mod))
